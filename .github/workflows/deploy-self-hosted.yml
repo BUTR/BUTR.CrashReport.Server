@@ -86,7 +86,7 @@ jobs:
             # Last-applied migration BEFORE migrating = the rollback target. Read with the NEW image.
             # Extract only the marker line so interleaved logging can't be mistaken for the id.
             DB_ENV="$(dirname "${COMPOSE}")/db.env"
-            MIGRATION_OUTPUT="$(docker run --rm --env-file "${DB_ENV}" "${IMAGE}:${IMAGE_TAG}" current-migration)"
+            MIGRATION_OUTPUT="$(docker run --rm --network deploy-migrations --env-file "${DB_ENV}" "${IMAGE}:${IMAGE_TAG}" current-migration)"
             PREV_MIGRATION="$(printf '%s\n' "${MIGRATION_OUTPUT}" | sed -n 's/^::MIGRATION_ID:://p' | tail -n1)"
             echo "${PREV_MIGRATION}" > "${STATE_DIR}/prev_migration"
             echo "Rollback migration target: ${PREV_MIGRATION:-<none>}"
@@ -121,7 +121,7 @@ jobs:
           script: |
             set -eu
 
-            docker run --rm --env-file "$(dirname "${COMPOSE}")/db.env" "${IMAGE}:${IMAGE_TAG}" migrate
+            docker run --rm --network deploy-migrations --env-file "$(dirname "${COMPOSE}")/db.env" "${IMAGE}:${IMAGE_TAG}" migrate
 
       - name: Deploy new tag
         timeout-minutes: 5
@@ -232,7 +232,7 @@ jobs:
             # only it defines the new Down()).
             docker service scale "${SERVICE}=0"
             if [ -n "${PREV_MIGRATION}" ]; then
-              if ! docker run --rm --env-file "$(dirname "${COMPOSE}")/db.env" "${IMAGE}:${IMAGE_TAG}" migrate-down "${PREV_MIGRATION}"; then
+                            if ! docker run --rm --network deploy-migrations --env-file "$(dirname "${COMPOSE}")/db.env" "${IMAGE}:${IMAGE_TAG}" migrate-down "${PREV_MIGRATION}"; then
                 echo "::error::migrate-down to ${PREV_MIGRATION} FAILED. Service left STOPPED to avoid running old code against an inconsistent schema. Manual DB recovery required before restarting."
                 exit 1
               fi
