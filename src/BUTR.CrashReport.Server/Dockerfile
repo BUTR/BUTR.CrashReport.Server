@@ -29,7 +29,7 @@ RUN dotnet publish "src/BUTR.CrashReport.Server/BUTR.CrashReport.Server.csproj" 
 
 # Chiseled (distroless) image: no shell or package manager, minimal attack surface, non-root by default.
 # Plain (non -extra) variant is fine because InvariantGlobalization is enabled (no ICU) and the app is all-UTC (no tzdata).
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled AS final
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-resolute-chiseled AS final
 WORKDIR /app
 COPY --from=publish /app/publish .
 
