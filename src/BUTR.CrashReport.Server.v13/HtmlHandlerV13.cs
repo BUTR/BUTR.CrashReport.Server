@@ -10,6 +10,7 @@ using Microsoft.Extensions.Logging;
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -69,9 +70,11 @@ public class HtmlHandlerV13
     }
 
     // Legacy (<13) reports embed their log sources in the HTML; recover them so the rebuilt report keeps them.
-    private static IEnumerable<LogSource> ParseLogs(string html)
+    // ParseLegacyHtmlLogs is a lazy iterator: materialize it here so parser exceptions (e.g. v1-2 reports have no
+    // div#log-files and the parser dereferences null) are caught by this try, not thrown later inside the renderer.
+    private static IReadOnlyList<LogSource> ParseLogs(string html)
     {
-        try { return CrashReportParser.ParseLegacyHtmlLogs(html); }
+        try { return CrashReportParser.ParseLegacyHtmlLogs(html).ToList(); }
         catch { return []; }
     }
 

@@ -3,6 +3,7 @@ using BUTR.CrashReport.Server.Models.Database;
 using BUTR.CrashReport.Server.v13;
 
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 using System;
 using System.Collections.Generic;
@@ -23,21 +24,27 @@ namespace BUTR.CrashReport.Server.Services;
 /// run can retry them.
 /// </para>
 /// <para>Idempotent: a report is considered migrated once it has an <see cref="OldHtmlEntity"/> row, so re-runs skip
-/// it. Pass a <c>limit</c> to bound the work per call and drain the backlog in chunks: call until <c>Migrated</c> is
-/// 0 (a residual <c>Remaining</c> then is reports whose HTML cannot be parsed and need manual attention).</para>
+/// it. Reports that already have a <see cref="JsonEntity"/> row are not candidates either: the current upload path
+/// stores rendered HTML plus JSON for legacy uploads, so they're already sanitized (and adding a second JSON row would
+/// violate its primary key and fail the whole slice). Pass a <c>limit</c> to bound the work per call and drain the
+/// backlog in chunks: call until <c>Migrated</c> is 0 (a residual <c>Remaining</c> then is reports that were skipped
+/// or failed and need manual attention).</para>
+/// <para>A report whose rebuild throws is logged and counted in <c>Failed</c>; it doesn't abort the slice.</para>
 /// </summary>
 public sealed class LegacyHtmlToJsonMigrator
 {
-    public sealed record MigrationResult(int Processed, int Migrated, int Skipped, int Remaining);
+    public sealed record MigrationResult(int Processed, int Migrated, int Skipped, int Failed, int Remaining);
 
     private const int BatchSize = 100;
 
+    private readonly ILogger _logger;
     private readonly IDbContextFactory<AppDbContext> _dbContextFactory;
     private readonly GZipCompressor _gZipCompressor;
     private readonly ZstdCompressionService _zstd;
 
-    public LegacyHtmlToJsonMigrator(IDbContextFactory<AppDbContext> dbContextFactory, GZipCompressor gZipCompressor, ZstdCompressionService zstd)
+    public LegacyHtmlToJsonMigrator(ILogger<LegacyHtmlToJsonMigrator> logger, IDbContextFactory<AppDbContext> dbContextFactory, GZipCompressor gZipCompressor, ZstdCompressionService zstd)
     {
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _dbContextFactory = dbContextFactory ?? throw new ArgumentNullException(nameof(dbContextFactory));
         _gZipCompressor = gZipCompressor ?? throw new ArgumentNullException(nameof(gZipCompressor));
         _zstd = zstd ?? throw new ArgumentNullException(nameof(zstd));
@@ -46,6 +53,7 @@ public sealed class LegacyHtmlToJsonMigrator
     private static IQueryable<Guid> Candidates(AppDbContext dbContext) => dbContext.HtmlEntities
         .Where(x => x.Report!.Version < 13)
         .Where(x => !dbContext.OldHtmlEntities.Any(o => o.CrashReportId == x.CrashReportId))
+        .Where(x => !dbContext.JsonEntities.Any(j => j.CrashReportId == x.CrashReportId))
         .Select(x => x.CrashReportId);
 
     /// <param name="limit">Maximum number of reports to re-render this call; null processes the whole backlog at once.</param>
@@ -63,6 +71,7 @@ public sealed class LegacyHtmlToJsonMigrator
         var processed = 0;
         var migrated = 0;
         var skipped = 0;
+        var failed = 0;
 
         for (var offset = 0; offset < ids.Count; offset += BatchSize)
         {
@@ -74,18 +83,30 @@ public sealed class LegacyHtmlToJsonMigrator
             {
                 processed++;
 
-                var originalCompressed = htmlEntity.DataCompressed;
-
+                // Decompress + rebuild before anything is added to the context, so a throwing report leaves nothing
+                // half-built in this slice's SaveChanges.
                 byte[] originalBytes;
+                HtmlHandlerV13.RebuiltLegacyReport? rebuilt;
+                try
                 {
-                    await using var decompressed = htmlEntity.DictId is { } dictId
-                        ? await _zstd.DecompressAsync(originalCompressed, dictId, ct)
-                        : await _gZipCompressor.DecompressAsync(originalCompressed, ct);
-                    originalBytes = decompressed.ToArray();
-                }
-                var original = Encoding.UTF8.GetString(originalBytes);
+                    var originalCompressed = htmlEntity.DataCompressed;
+                    await using (var decompressed = htmlEntity.DictId is { } dictId
+                                     ? await _zstd.DecompressAsync(originalCompressed, dictId, ct)
+                                     : await _gZipCompressor.DecompressAsync(originalCompressed, ct))
+                    {
+                        originalBytes = decompressed.ToArray();
+                    }
 
-                if (HtmlHandlerV13.Rebuild(original) is not { } rebuilt)
+                    rebuilt = HtmlHandlerV13.Rebuild(Encoding.UTF8.GetString(originalBytes));
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    _logger.LogError(e, "Failed to rebuild legacy report {CrashReportId} (version {Version})", htmlEntity.CrashReportId, htmlEntity.Report?.Version);
+                    failed++;
+                    continue;
+                }
+
+                if (rebuilt is null)
                 {
                     skipped++;
                     continue;
@@ -109,6 +130,6 @@ public sealed class LegacyHtmlToJsonMigrator
         await using (var dbContext = await _dbContextFactory.CreateDbContextAsync(ct))
             remaining = await Candidates(dbContext).CountAsync(ct);
 
-        return new MigrationResult(processed, migrated, skipped, remaining);
+        return new MigrationResult(processed, migrated, skipped, failed, remaining);
     }
 }
